@@ -15,9 +15,10 @@ Bankrut bierze dolewkę (+1 000), a dolewki widać w tabeli wyników.
 ## Jak to działa
 
 - Strona jest statyczna (HTML, CSS, JS), bez budowania i bez bazy danych.
-- Stan stołu trzyma przeglądarka gospodarza, reszta łączy się z nią bezpośrednio (WebRTC przez [PeerJS](https://peerjs.com)).
+- Stan stołu trzyma przeglądarka gospodarza. Wiadomości między graczami idą przez dwa publiczne przekaźniki MQTT po WebSocket (EMQX i HiveMQ) jednocześnie, więc gra działa, dopóki gracz i gospodarz mają wspólny choć jeden.
 - Stół działa, dopóki gospodarz ma otwartą kartę. Po odświeżeniu strony gospodarz i gracze wracają na swoje miejsca.
 - Losowanie: `crypto.getRandomValues`, równe szanse dla 0-36, wynik powstaje dopiero po zamknięciu zakładów.
+- Przekaźniki są publiczne: nie przesyłaj tędy niczego poza zabawą (lecą tam tylko ksywy i zakłady).
 
 ## Uruchomienie lokalne
 

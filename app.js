@@ -1,6 +1,6 @@
 /* Ruletka dla chłopaków. Żetony wirtualne, zero prawdziwych pieniędzy.
    Architektura: gospodarz (host) trzyma stan stołu w swojej przeglądarce,
-   reszta łączy się z nim bezpośrednio (WebRTC przez PeerJS). Bez serwera gry. */
+   a wiadomości między graczami idą przez publiczne przekaźniki MQTT (WebSocket). */
 'use strict';
 (() => {
   // ---------- narzędzia ----------
@@ -72,6 +72,8 @@
   const now = () => Date.now() + (isHost || !isFinite(offset) ? 0 : offset);
   const myP = () => (S && S.players[me.id]) || null;
   const anyBets = () => S.order.some((id) => Object.keys(S.players[id].bets).length);
+  const logLen = (p) => (p.log ? p.log.length : p.ln || 0);   // gospodarz ma pełny stan, gracze skrót
+  const prevSum = (p) => (p.prev ? sum(p.prev) : p.pv || 0);
   const equity = (p) => p.balance + (S.phase === 'result' ? 0 : sum(p.bets));
   const score = (p) => equity(p) - START * (1 + p.rebuys);
 
@@ -97,23 +99,70 @@
   };
   const buzz = (p) => { try { navigator.vibrate && navigator.vibrate(p); } catch {} };
 
-  // ---------- sieć: wspólne ----------
-  const Net = { peer: null, conn: null, code: null, lastHeard: 0, dialAt: 0, startAt: 0, stopped: false, ever: false, timer: null, status: 'ok' };
-  function peerOpts() {
-    const o = { debug: 1 };
-    // furtka testowa: własny serwer zaproszeń, tylko przy uruchomieniu lokalnym
-    const ps = new URLSearchParams(location.search).get('ps');
-    if (ps && /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) {
-      const [h, p] = ps.split(':');
-      Object.assign(o, { host: h, port: +p || 9000, path: '/', secure: false });
+  // ---------- sieć: przekaźnik MQTT po WebSocket ----------
+  // Zwykłe połączenie wss, bez P2P, więc przechodzi przez każdą sieć (LTE, Wi-Fi w biurze, hotel).
+  // Dwa niezależne przekaźniki naraz: gra działa, dopóki gracz i gospodarz mają wspólny choć jeden.
+  const P = window.Paho && (window.Paho.Client ? window.Paho : window.Paho.MQTT);
+  const BROKERS = (() => {
+    const q = new URLSearchParams(location.search).get('mq'); // furtka testowa, tylko przy uruchomieniu lokalnym
+    if (q && /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) return q.split(',');
+    return ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+  })();
+  const TOPIC = (code) => 'rlt1/' + code;
+  const Net = { links: [], onMsg: null, onLink: null, code: null, status: 'ok', timer: null, stopped: false, ever: false, sawAny: false,
+    startAt: 0, lastLive: 0, lastJoin: 0, lastPing: 0, inst: null, instAt: 0, seq: 0, sess: mkId(), n: 0, seenQ: new Set() };
+
+  function mkLink(uri) {
+    const L = { uri, up: false, c: null, subs: new Set(), dead: false };
+    const retry = (ms) => { if (L.dead || L.timer) return; L.timer = setTimeout(() => { L.timer = null; open(); }, ms); }; // najwyżej jedna próba naraz
+    function open() {
+      if (L.dead) return;
+      const old = L.c; let c;
+      if (old) { try { old.disconnect(); } catch {} }
+      try { c = L.c = new P.Client(uri, 'rlt-' + mkId() + mkId()); } catch { return; }
+      c.onMessageArrived = (m) => {
+        if (L.c !== c || !Net.onMsg) return;
+        let s = ''; try { s = m.payloadString; } catch {}
+        Net.onMsg(m.destinationName, s, !!m.retained);
+      };
+      c.onConnectionLost = () => { if (L.c !== c) return; L.up = false; if (Net.onLink) Net.onLink(); retry(1500); };
+      try {
+        c.connect({
+          timeout: 8, keepAliveInterval: 20, cleanSession: true, mqttVersion: 4, mqttVersionExplicit: true,
+          onSuccess: () => {
+            if (L.c !== c || L.dead) return;
+            L.up = true;
+            for (const t of L.subs) { try { c.subscribe(t, { qos: 1 }); } catch {} }
+            if (Net.onLink) Net.onLink();
+          },
+          onFailure: () => { if (L.c === c) retry(3000); },
+        });
+      } catch { retry(3000); }
     }
-    return o;
+    L.sub = (t) => { L.subs.add(t); if (L.up) { try { L.c.subscribe(t, { qos: 1 }); } catch {} } };
+    L.unsub = (t) => { L.subs.delete(t); if (L.up) { try { L.c.unsubscribe(t); } catch {} } };
+    L.pub = (t, s, qos, retain) => { if (!L.up) return false; try { L.c.send(t, s, qos || 0, !!retain); return true; } catch { return false; } };
+    L.close = () => { L.dead = true; L.up = false; try { L.c.disconnect(); } catch {} };
+    open();
+    return L;
   }
+  const anyUp = () => Net.links.some((l) => l.up);
+  const sub = (t) => Net.links.forEach((l) => l.sub(t));
+  const unsub = (t) => Net.links.forEach((l) => l.unsub(t));
+  function pub(t, obj, qos, retain) {
+    const s = obj == null ? '' : JSON.stringify(obj); let ok = false;
+    for (const l of Net.links) ok = l.pub(t, s, qos, retain) || ok;
+    return ok;
+  }
+  function netClose() { Net.links.forEach((l) => l.close()); Net.links = []; Net.onMsg = null; Net.onLink = null; }
+  function netOpen(onMsg) { netClose(); Net.onMsg = onMsg; Net.links = BROKERS.map(mkLink); }
   function setStatus(s) { if (Net.status !== s) { Net.status = s; renderNet(); } }
+  const parse = (payload) => { if (!payload) return null; try { const m = JSON.parse(payload); return m && typeof m === 'object' ? m : null; } catch { return null; } };
 
   // ---------- gospodarz ----------
   const Host = {
-    conns: new Map(), seen: new Map(), timer: null, sendT: null, started: false, slow: 0,
+    sess: new Map(), timer: null, sendT: null, started: false, taken: false, beat: 0,
+    inst: mkId(), instAt: 0, seq: 0, pq: 0,
 
     fresh(code) {
       return { v: 1, code, hostId: me.id, round: 1, phase: 'bets', deadline: null, betMs: 30000, spinStart: null, resultAt: null, result: null, last: null, history: [], players: {}, order: [] };
@@ -128,10 +177,11 @@
       S.order.push(id);
       return true;
     },
-    nope(pid, why) {
-      if (pid === me.id) return toast(why);
-      const c = this.conns.get(pid); if (c && c.open) { try { c.send({ t: 'nope', why }); } catch {} }
+    tell(pid, m) { // wiadomość tylko do jednego gracza
+      if (pid === me.id) { if (m.t === 'nope') toast(m.why); return; }
+      pub(`${TOPIC(S.code)}/p/${pid}`, { ...m, q: ++this.pq, inst: this.inst }, 1);
     },
+    nope(pid, why) { this.tell(pid, { t: 'nope', why }); },
     stopClockIfEmpty() { if (!anyBets()) S.deadline = null; },
 
     handle(pid, m) {
@@ -191,7 +241,7 @@
       S.phase = 'bets'; S.round++; S.result = null; S.spinStart = null; S.resultAt = null; S.deadline = null;
       for (const id of S.order) { const p = S.players[id]; p.bets = {}; p.log = []; }
     },
-    spinNow() { if (S.phase === 'bets' && anyBets()) { this.spin(Date.now()); this.push(); } },
+    spinNow() { if (!this.taken && S.phase === 'bets' && anyBets()) { this.spin(Date.now()); this.push(); } },
     setBetMs(ms) { if ([15000, 30000, 45000, 60000].includes(ms)) { S.betMs = ms; this.push(); } },
     resetTable() {
       for (const id of S.order) { const p = S.players[id]; Object.assign(p, { balance: START, rebuys: 0, bets: {}, log: [], prev: null, net: 0, stake: 0 }); }
@@ -200,158 +250,189 @@
     },
 
     tick() {
+      if (this.taken) return;
       const T = Date.now(); let ch = false;
       if (S.phase === 'bets' && S.deadline != null && T >= S.deadline) { if (anyBets()) this.spin(T); else S.deadline = null; ch = true; }
       else if (S.phase === 'spin' && T >= S.spinStart + SPIN_MS) { this.settle(T); ch = true; }
       else if (S.phase === 'result' && T >= S.resultAt + RESULT_MS) { this.nextRound(); ch = true; }
-      for (const [pid, t] of this.seen) {
-        const p = S.players[pid];
-        if (p && p.online && pid !== me.id && T - t > 14000) { p.online = false; ch = true; }
+      for (const id of S.order) {
+        if (id === me.id) continue;
+        const p = S.players[id], se = this.sess.get(id);
+        if (p.online && (!se || T - se.seen > 13000)) { p.online = false; ch = true; }
       }
       if (ch) this.push();
-      // pilnowanie połączenia z serwerem zaproszeń (nowi gracze wchodzą przez niego)
-      if (T - this.slow > 5000) {
-        this.slow = T;
-        const pr = Net.peer;
-        if (pr && pr.destroyed) hostOpen(S.code, true, 0);
-        else if (pr && pr.disconnected) { try { pr.reconnect(); } catch {} }
+      else if (T - this.beat > 2500) this.send(); // puls: gracze wiedzą, że gospodarz żyje
+    },
+    view() { // odchudzony stan do wysyłki (bez historii kliknięć)
+      const players = {};
+      for (const id of S.order) {
+        const p = S.players[id];
+        players[id] = { id, name: p.name, color: p.color, balance: p.balance, rebuys: p.rebuys, online: p.online, bets: p.bets, net: p.net, stake: p.stake, ln: p.log.length, pv: p.prev ? sum(p.prev) : 0 };
       }
+      return { ...S, players };
+    },
+    send(extra) {
+      this.beat = Date.now();
+      pub(TOPIC(S.code) + '/s', { t: 'state', inst: this.inst, instAt: this.instAt, seq: ++this.seq, now: Date.now(), s: this.view(), ...extra }, 0, !extra);
     },
     push() {
       LS.set('ruletka.host', { at: Date.now(), s: S });
       render();
-      if (this.sendT) return;
-      this.sendT = setTimeout(() => {
-        this.sendT = null;
-        const msg = { t: 'state', s: S, now: Date.now() };
-        for (const c of this.conns.values()) if (c.open) { try { c.send(msg); } catch {} }
-      }, 35);
+      if (this.sendT || this.taken) return;
+      this.sendT = setTimeout(() => { this.sendT = null; if (!this.taken) this.send(); }, 40);
     },
-    onConn(c) {
-      let pid = null;
-      c.on('data', (m) => {
-        if (!m || typeof m !== 'object' || !S) return;
-        if (m.t === 'join') {
-          const id = String(m.id || '').slice(0, 24), name = cleanName(m.name);
-          if (!id || !name) return;
-          if (id === S.hostId) { try { c.send({ t: 'reid' }); } catch {} return; }
-          if (!Host.addPlayer(id, name)) { try { c.send({ t: 'full' }); } catch {} return; }
-          pid = id;
-          const old = Host.conns.get(id);
-          if (old && old !== c) { try { old.send({ t: 'dup' }); } catch {} setTimeout(() => { try { old.close(); } catch {} }, 300); }
-          Host.conns.set(id, c); Host.seen.set(id, Date.now());
-          try { c.send({ t: 'state', s: S, now: Date.now() }); } catch {}
-          Host.push();
-          return;
-        }
-        if (!pid || Host.conns.get(pid) !== c) return;
-        Host.seen.set(pid, Date.now());
-        if (m.t === 'ping') {
-          try { c.send({ t: 'pong', now: Date.now() }); } catch {}
-          const p = S.players[pid]; if (p && !p.online) { p.online = true; Host.push(); }
-          return;
-        }
-        Host.handle(pid, m);
-      });
-      c.on('close', () => {
-        if (pid && Host.conns.get(pid) === c) {
-          Host.conns.delete(pid);
-          const p = S && S.players[pid]; if (p && p.online) { p.online = false; Host.push(); }
-        }
-      });
-      c.on('error', () => {});
+    close() { // gospodarz wstaje: powiadom graczy i wyczyść zapis stołu na przekaźnikach
+      this.taken = true; clearInterval(this.timer);
+      this.send({ closed: true });
+      pub(TOPIC(S.code) + '/s', null, 0, true);
+    },
+    stepDown() { this.taken = true; clearInterval(this.timer); setStatus('taken'); },
+
+    onMsg(topic, payload, retained) {
+      const m = parse(payload); if (!m || !S) return;
+      const base = TOPIC(S.code);
+      if (topic === base + '/s') { // nowsza karta tego samego gospodarza przejmuje stół
+        if (!retained && m.inst && m.inst !== this.inst && m.s && m.s.hostId === S.hostId && m.instAt > this.instAt) this.stepDown();
+        return;
+      }
+      if (topic !== base + '/a' || this.taken) return;
+      const id = String(m.id || '').slice(0, 24), ss = String(m.ss || '').slice(0, 16);
+      if (!id || !ss) return;
+      if (id === S.hostId) { if (m.t === 'join') pub(`${base}/p/${id}`, { t: 'reid', ss, q: ++this.pq, inst: this.inst }, 1); return; }
+      const T = Date.now();
+      let se = this.sess.get(id);
+      if (m.t === 'join') {
+        const name = cleanName(m.name); if (!name) return;
+        if (!this.addPlayer(id, name)) return this.tell(id, { t: 'full', ss });
+        if (se && se.ss !== ss && T - se.seen < 6000) this.tell(id, { t: 'dup', ss: se.ss });
+        if (!se || se.ss !== ss) se = { ss, ns: new Set(), seen: T };
+        se.seen = T; this.sess.set(id, se);
+        this.push();
+        return;
+      }
+      const p = S.players[id];
+      if (!p) return this.tell(id, { t: 'who', ss });
+      if (!se || (se.ss !== ss && T - se.seen > 6000)) { se = { ss, ns: new Set(), seen: T }; this.sess.set(id, se); }
+      if (se.ss !== ss) return; // stara karta tego gracza
+      se.seen = T;
+      if (m.t === 'bye') { se.seen = 0; if (p.online) { p.online = false; this.push(); } return; }
+      if (!p.online) { p.online = true; this.push(); }
+      if (m.t === 'ping') return;
+      const n = +m.n || 0;
+      if (!n || se.ns.has(n)) return; // powtórka (potwierdzenie albo drugi przekaźnik)
+      se.ns.add(n);
+      this.handle(id, m);
     },
   };
 
-  function hostOpen(code, restored, attempt) {
-    if (Net.peer && !Net.peer.destroyed) { try { Net.peer.destroy(); } catch {} }
-    const peer = Net.peer = new Peer(HOST_PREFIX + code, peerOpts());
-    peer.on('open', () => {
-      if (Net.peer !== peer) return;
-      setStatus('ok');
-      if (Host.started) return;
-      Host.started = true; isHost = true;
-      if (!S) { S = Host.fresh(code); }
+  function hostStart(code, restored) {
+    isHost = true; Net.stopped = false;
+    Host.instAt = Date.now();
+    const ownId = restored ? S.hostId : me.id;
+    let chosen = code, foreign = false, upAt = 0;
+    const t0 = Date.now();
+    netOpen((topic, payload, retained) => {
+      if (Host.started) return Host.onMsg(topic, payload, retained);
+      if (topic !== TOPIC(chosen) + '/s') return; // sonda: czy pod tym kodem ktoś już gra?
+      const m = parse(payload);
+      if (m && m.s && m.s.hostId !== ownId) foreign = true;
+    });
+    const subAll = () => { sub(TOPIC(chosen) + '/s'); sub(TOPIC(chosen) + '/a'); };
+    subAll();
+    const probe = setInterval(() => {
+      const T = Date.now();
+      if (!anyUp()) {
+        if (T - t0 > 13000) { clearInterval(probe); lobbyFail('Nie mogę połączyć się z serwerem gry. Sprawdź internet i spróbuj jeszcze raz.'); }
+        return;
+      }
+      if (!upAt) { upAt = T; return; }
+      if (T - upAt < 1300) return;
+      if (foreign && !restored) { // kod zajęty: losujemy inny
+        unsub(TOPIC(chosen) + '/s'); unsub(TOPIC(chosen) + '/a');
+        chosen = mkCode(); foreign = false; upAt = T; subAll();
+        return;
+      }
+      clearInterval(probe);
+      Host.started = true;
+      if (!S) S = Host.fresh(chosen);
       me.id = S.hostId; SS.set('ruletka.pid', me.id);
       Host.addPlayer(me.id, me.name);
       for (const id of S.order) if (id !== me.id) S.players[id].online = false;
       Host.timer = setInterval(() => Host.tick(), 200);
+      Net.onLink = () => setStatus(Host.taken ? 'taken' : anyUp() ? 'ok' : 'lost');
       enterGame();
       Host.push();
-    });
-    peer.on('connection', (c) => Host.onConn(c));
-    peer.on('disconnected', () => { if (Net.peer === peer && Host.started) setStatus('sig'); });
-    peer.on('error', (e) => {
-      if (Net.peer !== peer) return;
-      if (e.type === 'unavailable-id') {
-        try { peer.destroy(); } catch {}
-        if (Host.started) { setStatus('sig'); return; } // tick spróbuje ponownie
-        if (!restored) return hostOpen(mkCode(), false, 0);
-        if (attempt < 8) return void setTimeout(() => hostOpen(code, true, attempt + 1), 2500);
-        return lobbyFail('Ten stół jest już otwarty w innej karcie lub na innym urządzeniu.');
-      }
-      if (!Host.started) lobbyFail('Nie mogę połączyć się z serwerem zaproszeń. Sprawdź internet i spróbuj jeszcze raz.');
-      else setStatus('sig');
-    });
+    }, 150);
   }
 
   // ---------- gracz (klient) ----------
   function clientStart(code) {
-    isHost = false; Net.code = code; Net.stopped = false; Net.ever = false; Net.startAt = Date.now();
-    clientDial();
-    clearInterval(Net.timer); Net.timer = setInterval(clientWatch, 2000);
+    isHost = false;
+    Object.assign(Net, { code, stopped: false, ever: false, sawAny: false, startAt: Date.now(), lastLive: 0, lastJoin: 0, lastPing: 0, inst: null, instAt: 0, seq: 0 });
+    Net.seenQ = new Set(); offset = -Infinity;
+    netOpen(clientMsg);
+    sub(TOPIC(code) + '/s'); sub(`${TOPIC(code)}/p/${me.id}`);
+    Net.onLink = clientWatch;
+    clearInterval(Net.timer); Net.timer = setInterval(clientWatch, 1000);
   }
-  function clientDrop() {
-    const p = Net.peer; Net.peer = null; Net.conn = null;
-    if (p && !p.destroyed) { try { p.destroy(); } catch {} }
-  }
-  function clientDial() {
-    clientDrop();
-    if (Net.ever) setStatus('lost');
-    offset = -Infinity; Net.dialAt = Date.now();
-    const peer = Net.peer = new Peer(peerOpts());
-    peer.on('open', () => {
-      if (Net.peer !== peer) return;
-      const c = Net.conn = peer.connect(HOST_PREFIX + Net.code, { reliable: true, serialization: 'json' });
-      c.on('open', () => { try { c.send({ t: 'join', id: me.id, name: me.name }); } catch {} });
-      c.on('data', (m) => { if (Net.conn === c) onHostMsg(m); });
-      c.on('close', () => { if (Net.conn === c) { Net.conn = null; if (!Net.stopped) setStatus('lost'); } });
-      c.on('error', () => {});
-    });
-    peer.on('disconnected', () => { try { if (Net.peer === peer && !peer.destroyed) peer.reconnect(); } catch {} });
-    peer.on('error', (e) => {
-      if (Net.peer !== peer) return;
-      if (e.type === 'peer-unavailable' && !Net.ever) return lobbyFail(`Nie widzę stołu ${Net.code}. Sprawdź kod albo poproś gospodarza, żeby otworzył stół.`);
-      if (Net.ever) setStatus(e.type === 'peer-unavailable' ? 'nohost' : 'lost');
-    });
+  function sendJoin() {
+    Net.lastJoin = Date.now();
+    pub(TOPIC(Net.code) + '/a', { t: 'join', id: me.id, ss: Net.sess, name: me.name }, 1);
   }
   function clientWatch() {
-    if (Net.stopped) return;
-    const T = Date.now();
-    if (Net.conn && Net.conn.open) {
-      try { Net.conn.send({ t: 'ping' }); } catch {}
-      if (Net.lastHeard && T - Net.lastHeard > 12000) clientDial();
-    } else if (T - Net.dialAt > 7000) {
-      if (!Net.ever && T - Net.startAt > 26000) return lobbyFail('Nie udało się połączyć ze stołem. Spróbuj jeszcze raz.');
-      clientDial();
+    if (Net.stopped || isHost || !Net.code) return;
+    const T = Date.now(), up = anyUp();
+    if (!Net.ever) { // jeszcze nie przy stole: pukamy, aż gospodarz odpowie
+      if (up && T - Net.lastJoin > 2500) sendJoin();
+      if (T - Net.startAt > 14000) {
+        lobbyFail(!up ? 'Nie mogę połączyć się z serwerem gry. Sprawdź internet i spróbuj jeszcze raz.'
+          : Net.sawAny ? `Gospodarz stołu ${Net.code} jest teraz offline. Poproś, żeby otworzył stół.`
+          : `Nie widzę stołu ${Net.code}. Sprawdź kod albo poproś gospodarza, żeby otworzył stół.`);
+      }
+      return;
     }
+    setStatus(!up ? 'lost' : T - Net.lastLive > 9000 ? 'nohost' : 'ok');
+    if (up && T - Net.lastPing > 4000) { Net.lastPing = T; pub(TOPIC(Net.code) + '/a', { t: 'ping', id: me.id, ss: Net.sess }, 0); }
   }
-  function onHostMsg(m) {
-    if (!m || typeof m !== 'object') return;
-    Net.lastHeard = Date.now();
-    if (typeof m.now === 'number') offset = Math.max(offset, m.now - Date.now());
+  function clientMsg(topic, payload, retained) {
+    const m = parse(payload); if (!m || !Net.code) return;
+    const base = TOPIC(Net.code);
+    if (topic === base + '/s') {
+      if (m.t !== 'state' || !m.s || !m.s.players) return;
+      Net.sawAny = true;
+      if (retained && !Net.ever) return; // stary zapis stołu: czekamy na żywy sygnał gospodarza
+      if (m.inst === Net.inst) { if (m.seq <= Net.seq) return; }
+      else if (m.instAt < Net.instAt) return; // poprzednia karta gospodarza
+      else { Net.inst = m.inst; Net.instAt = m.instAt; offset = -Infinity; }
+      Net.seq = m.seq;
+      if (!retained) { Net.lastLive = Date.now(); if (typeof m.now === 'number') offset = Math.max(offset, m.now - Date.now()); }
+      if (m.closed) return lobbyFail('Gospodarz zamknął stół.');
+      if (!m.s.players[me.id]) { // gospodarz mnie nie zna (jeszcze albo już)
+        if (Net.ever && !Net.stopped && Date.now() - Net.lastJoin > 2500) sendJoin();
+        if (!Net.ever) return;
+      }
+      S = m.s; Net.ever = true;
+      if (!Net.stopped) setStatus('ok');
+      if (!inGame) enterGame();
+      render();
+      return;
+    }
+    if (topic !== `${base}/p/${me.id}`) return;
+    if (m.ss && m.ss !== Net.sess) return;
+    const key = m.inst + ':' + m.q; if (Net.seenQ.has(key)) return; Net.seenQ.add(key);
     switch (m.t) {
-      case 'state': S = m.s; Net.ever = true; setStatus('ok'); if (!inGame) enterGame(); render(); break;
       case 'nope': toast(m.why); break;
       case 'full': lobbyFail('Stół jest pełny (12 graczy).'); break;
-      case 'reid': me.id = mkId(); SS.set('ruletka.pid', me.id); try { Net.conn.send({ t: 'join', id: me.id, name: me.name }); } catch {} break;
+      case 'who': if (!Net.stopped) sendJoin(); break;
+      case 'reid': // ta sama przeglądarka co gospodarz: bierzemy osobne miejsce
+        unsub(`${base}/p/${me.id}`); me.id = mkId(); SS.set('ruletka.pid', me.id); sub(`${base}/p/${me.id}`); sendJoin(); break;
       case 'dup': Net.stopped = true; setStatus('dup'); break;
     }
   }
   function send(m) {
     if (!S) return;
-    if (isHost) Host.handle(me.id, m);
-    else if (Net.conn && Net.conn.open) { try { Net.conn.send(m); } catch {} }
+    if (isHost) { if (!Host.taken) Host.handle(me.id, m); }
+    else if (anyUp() && !Net.stopped) pub(TOPIC(Net.code) + '/a', { ...m, id: me.id, ss: Net.sess, n: ++Net.n }, 1);
     else toast('Brak połączenia ze stołem');
   }
 
@@ -361,8 +442,9 @@
   let busy = false;
 
   function lobbyFail(msg) {
-    busy = false; Net.stopped = true; clearInterval(Net.timer); clientDrop();
-    if (inGame) { location.href = location.pathname; return; }
+    busy = false; Net.stopped = true; clearInterval(Net.timer); netClose();
+    if (inGame) { SS.del('ruletka.in'); SS.set('ruletka.msg', msg); location.href = location.pathname; return; }
+    isHost = false;
     $('#lobbyErr').textContent = msg;
     document.querySelectorAll('#lobbyForm .btn').forEach((b) => { b.disabled = false; if (b.dataset.label) b.textContent = b.dataset.label; });
   }
@@ -376,8 +458,8 @@
     if (!n) { $('#lobbyErr').textContent = 'Wpisz ksywę, żeby było wiadomo, kto przegrywa.'; $('#nameInput').focus(); return false; }
     me.name = n; LS.set('ruletka.name', n); return true;
   }
-  function goCreate(btn) { if (!takeName()) return; lobbyBusy(btn); Snd.ensure(); S = null; hostOpen(mkCode(), false, 0); }
-  function goResume(btn) { if (!takeName()) return; lobbyBusy(btn); Snd.ensure(); S = savedHost.s; hostOpen(S.code, true, 0); }
+  function goCreate(btn) { if (!takeName()) return; lobbyBusy(btn); Snd.ensure(); S = null; hostStart(mkCode(), false); }
+  function goResume(btn) { if (!takeName()) return; lobbyBusy(btn); Snd.ensure(); S = savedHost.s; hostStart(S.code, true); }
   function goJoin(code, btn) {
     if (!takeName()) return;
     if (code.length !== 4) { $('#lobbyErr').textContent = 'Kod stołu ma 4 litery.'; return; }
@@ -386,6 +468,8 @@
   }
   function initLobby() {
     $('#nameInput').value = me.name;
+    const note = SS.get('ruletka.msg'); if (note) { SS.del('ruletka.msg'); $('#lobbyErr').textContent = note; }
+    if (!P) { $('#lobbyErr').textContent = 'Nie udało się wczytać gry. Odśwież stronę.'; return; }
     if (urlCode) {
       $('#joinKnown').hidden = false; $('#joinFresh').hidden = true;
       $('#lobbyLead').innerHTML = 'Stół <b></b> czeka. Podaj ksywę i siadaj.';
@@ -635,9 +719,9 @@
     const open = S.phase === 'bets', has = Object.keys(p.bets).length > 0;
     $('#balance').textContent = fmt(p.balance);
     $('#onTable').textContent = fmt(S.phase === 'result' ? 0 : sum(p.bets));
-    $('#undoBtn').disabled = !(open && p.log.length);
+    $('#undoBtn').disabled = !(open && logLen(p));
     $('#clearBtn').disabled = !(open && has);
-    $('#rebetBtn').disabled = !(open && !has && p.prev && sum(p.prev) <= p.balance);
+    $('#rebetBtn').disabled = !(open && !has && prevSum(p) > 0 && prevSum(p) <= p.balance);
     const broke = open && p.balance < CHIPS[0] && !has;
     $('#rebuyBtn').hidden = !broke; $('#chips').hidden = broke;
     $('#rebuyBtn').textContent = `Dolewka +${fmt(START)}` + (p.rebuys ? ` (to już ${p.rebuys + 1}.)` : '');
@@ -675,14 +759,13 @@
   function renderNet() {
     const bar = $('#netbar'); if (!bar || !inGame) return;
     const txt = {
-      ok: '', lost: 'Łączę ponownie ze stołem…', nohost: 'Gospodarz jest offline. Czekam, aż wróci…',
-      sig: 'Brak łączności z serwerem zaproszeń. Gra trwa, ale nowi gracze chwilowo nie wejdą.',
-      dup: 'Ten stół masz otwarty w innej karcie.',
+      ok: '', lost: 'Brak połączenia z internetem. Łączę ponownie…', nohost: 'Gospodarz nie odpowiada. Czekam, aż wróci…',
+      dup: 'Ten stół masz otwarty w innej karcie.', taken: 'Ten stół prowadzisz teraz w innej karcie. Tutaj gra stoi.',
     }[Net.status] || '';
     bar.hidden = !txt; bar.textContent = txt;
     if (Net.status === 'dup') {
       const b = document.createElement('button'); b.textContent = 'Graj tutaj';
-      b.addEventListener('click', () => { Net.stopped = false; setStatus('lost'); clientDial(); });
+      b.addEventListener('click', () => { Net.stopped = false; setStatus('ok'); sendJoin(); });
       bar.appendChild(b);
     }
   }
@@ -730,8 +813,10 @@
     $('#resetBtn').addEventListener('click', () => { if (isHost && confirm('Wszyscy wracają do 1 000 żetonów, a historia i dolewki znikają. Na pewno?')) { Host.resetTable(); $('#menu').close(); } });
     $('#leaveBtn').addEventListener('click', () => {
       if (isHost && !confirm('Jesteś gospodarzem. Jak wstaniesz, stół zamyka się dla wszystkich. Na pewno?')) return;
-      SS.del('ruletka.in'); if (isHost) LS.del('ruletka.host');
-      location.href = location.pathname;
+      SS.del('ruletka.in');
+      if (isHost) { LS.del('ruletka.host'); Host.close(); }
+      else pub(TOPIC(Net.code) + '/a', { t: 'bye', id: me.id, ss: Net.sess }, 0);
+      setTimeout(() => { location.href = location.pathname; }, 400); // chwila na wysłanie pożegnania
     });
   }
 
