@@ -1,0 +1,28 @@
+# Ruletka
+
+Ruletka online dla zabawy: jeden stół, każdy gra ze swojego telefonu. Żetony są wirtualne, bez prawdziwych pieniędzy.
+
+## Jak grać
+
+1. Gospodarz wchodzi na stronę, wpisuje ksywę i klika **Załóż stół**.
+2. Wysyła reszcie link (przycisk z kodem stołu u góry).
+3. Każdy dostaje 1 000 żetonów. Pierwszy postawiony żeton startuje zegar zakładów.
+4. Koło kręci się u wszystkich jednocześnie, wypłaty liczą się same.
+
+Zasady: ruletka europejska (jedno zero). Numer 35:1, tuzin i kolumna 2:1, kolor / parzyste / 1-18 / 19-36 1:1.
+Bankrut bierze dolewkę (+1 000), a dolewki widać w tabeli wyników.
+
+## Jak to działa
+
+- Strona jest statyczna (HTML, CSS, JS), bez budowania i bez bazy danych.
+- Stan stołu trzyma przeglądarka gospodarza, reszta łączy się z nią bezpośrednio (WebRTC przez [PeerJS](https://peerjs.com)).
+- Stół działa, dopóki gospodarz ma otwartą kartę. Po odświeżeniu strony gospodarz i gracze wracają na swoje miejsca.
+- Losowanie: `crypto.getRandomValues`, równe szanse dla 0-36, wynik powstaje dopiero po zamknięciu zakładów.
+
+## Uruchomienie lokalne
+
+```
+python3 -m http.server 8080
+```
+
+i otwórz http://localhost:8080
