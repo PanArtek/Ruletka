@@ -107,7 +107,7 @@
   const BROKERS = (() => {
     const q = new URLSearchParams(location.search).get('mq'); // furtka testowa, tylko przy uruchomieniu lokalnym
     if (q && /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) return q.split(',');
-    return ['wss://mqtt.eclipseprojects.io:443/mqtt', 'wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+    return ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://mqtt.eclipseprojects.io:443/mqtt'];
   })();
   const TOPIC = (code) => 'rlt1/' + code;
   const Net = { links: [], onMsg: null, onLink: null, code: null, status: 'ok', timer: null, stopped: false, ever: false, sawAny: false,
@@ -439,7 +439,9 @@
 
   // ---------- lobby ----------
   const urlCode = cleanCode(new URLSearchParams(location.search).get('stol'));
-  const savedHost = (() => { const h = LS.get('ruletka.host'); return h && h.s && h.s.code && Date.now() - h.at < 12 * 3600e3 ? h : null; })();
+  // ?gosc=1: druga karta w tej samej przeglądarce siada jako zwykły gracz (do testów na jednym komputerze)
+  const asGuest = new URLSearchParams(location.search).get('gosc') === '1';
+  const savedHost = asGuest ? null : (() => { const h = LS.get('ruletka.host'); return h && h.s && h.s.code && Date.now() - h.at < 12 * 3600e3 ? h : null; })();
   let busy = false;
 
   function lobbyFail(msg) {
