@@ -101,12 +101,13 @@
 
   // ---------- sieć: przekaźnik MQTT po WebSocket ----------
   // Zwykłe połączenie wss, bez P2P, więc przechodzi przez każdą sieć (LTE, Wi-Fi w biurze, hotel).
-  // Dwa niezależne przekaźniki naraz: gra działa, dopóki gracz i gospodarz mają wspólny choć jeden.
+  // Trzy niezależne przekaźniki naraz (jeden na porcie 443, dla sieci z zaporą): gra działa,
+  // dopóki gracz i gospodarz mają wspólny choć jeden.
   const P = window.Paho && (window.Paho.Client ? window.Paho : window.Paho.MQTT);
   const BROKERS = (() => {
     const q = new URLSearchParams(location.search).get('mq'); // furtka testowa, tylko przy uruchomieniu lokalnym
     if (q && /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) return q.split(',');
-    return ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+    return ['wss://mqtt.eclipseprojects.io:443/mqtt', 'wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
   })();
   const TOPIC = (code) => 'rlt1/' + code;
   const Net = { links: [], onMsg: null, onLink: null, code: null, status: 'ok', timer: null, stopped: false, ever: false, sawAny: false,
@@ -784,9 +785,10 @@
     $('#betMsOpt').hidden = !isHost; $('#resetBtn').hidden = !isHost;
     $('#betMs').value = String(S.betMs);
     $('#sndToggle').checked = Snd.on;
-    $('#hostNote').textContent = isHost
+    $('#hostNote').textContent = (isHost
       ? 'Jesteś gospodarzem: stół działa, dopóki masz otwartą tę kartę. Nie gaś ekranu.'
-      : 'Stół prowadzi gospodarz (★). Gdy zamknie kartę, gra czeka na jego powrót.';
+      : 'Stół prowadzi gospodarz (★). Gdy zamknie kartę, gra czeka na jego powrót.')
+      + ` Łącza: ${Net.links.filter((l) => l.up).length} z ${Net.links.length}.`;
   }
 
   let toastT = null;
